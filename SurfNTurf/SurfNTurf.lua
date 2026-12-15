@@ -62,6 +62,8 @@ local stable = { mount = false, swim = false }  -- what we act on (debounced)
 local since = { mount = 0, swim = 0 }
 local nextTry = {}
 local lastBagWarning = 0
+local holdUntil = 0              -- no swaps before this time (set after loading screens)
+local lastLogLine                -- last history line written, to skip repeats
 
 -- Shows a message in chat and at the bottom of the settings window.
 local function Notify(msg)
@@ -157,6 +159,18 @@ local function UpdateState(key, value, now)
     end
 end
 
+-- Keeps a short history of swaps in the saved settings file, so that if gear ever
+-- ends up wrong there is a record of what the addon did and why.
+local function Log(what, slot, item, other)
+    local log = db.log
+    local line = ("%s slot %d: %s | %s"):format(what, slot,
+        NameFromLink(item) or tostring(item), NameFromLink(other) or tostring(other))
+    if line == lastLogLine then return end   -- a retry of the same step: don't repeat it
+    lastLogLine = line
+    log[#log + 1] = date("%m-%d %H:%M:%S") .. " " .. line
+    if #log > 60 then table.remove(log, 1) end
+end
+
 -- Returns true if it used the cursor (only one cursor move per pass is safe).
 local function ProcessSlot(slot, now, cursorUsed)
     local mountItem, swimItem = db.sets.mount[slot], db.sets.swim[slot]
@@ -175,18 +189,34 @@ local function ProcessSlot(slot, now, cursorUsed)
     if want then
         if current ~= want then
             if not currentIsOurs then
-                db.saved[slot] = GetInventoryItemLink("player", slot) or EMPTY
+                local link = GetInventoryItemLink("player", slot)
+                if link then
+                    db.saved[slot] = link
+                elseif db.saved[slot] == nil then
+                    -- Only call the slot empty if nothing is remembered for it. A
+                    -- remembered item is never replaced by "empty": the game can
+                    -- briefly show a full slot as empty around loading screens.
+                    db.saved[slot] = EMPTY
+                end
             end
+            Log("put on", slot, want, db.saved[slot])
             EquipItemByName(want, slot)
             nextTry[slot] = now + RETRY
         end
     elseif currentIsOurs then
         local saved = db.saved[slot]
+        if (not saved or saved == EMPTY) and db.normal[slot] then
+            -- Nothing remembered for this swap: fall back to the last normal item
+            -- seen in this slot, so the slot is not left empty.
+            saved = db.normal[slot]
+            Log("fallback", slot, current, saved)
+        end
         local found, known = false, true
         if saved and saved ~= EMPTY then
             found, known = InBags(NameFromLink(saved))
         end
         if found then
+            Log("put back", slot, saved, current)
             EquipItemByName(saved, slot)
             nextTry[slot] = now + RETRY
         elseif not known then
@@ -194,17 +224,25 @@ local function ProcessSlot(slot, now, cursorUsed)
             -- than taking it off and losing track of what should go back.
             nextTry[slot] = now + RETRY
         elseif not cursorUsed then
+            Log("to bags", slot, current, saved)
             nextTry[slot] = now + RETRY
-            return PutInBags(slot, now)
+            local moved = PutInBags(slot, now)
+            -- The swap is over once our item is off, so nothing stays remembered.
+            if moved then db.saved[slot] = nil end
+            return moved
         end
-    else
+    elseif current then
+        -- A normal item is definitely being worn: the swap is over. Remember it as
+        -- this slot's normal item. (An empty-looking slot proves nothing, so what
+        -- is remembered is kept in that case.)
         db.saved[slot] = nil
+        db.normal[slot] = GetInventoryItemLink("player", slot) or db.normal[slot]
     end
     return false
 end
 
 local function Evaluate(now)
-    if not db or not db.enabled or Blocked() then return end
+    if not db or not db.enabled or now < holdUntil or Blocked() then return end
     local cursorUsed = false
     local seen = {}
     for _, set in pairs(db.sets) do
@@ -275,6 +313,7 @@ local function SetTrinketSlot(new)
         set[new], set[old] = set[old], nil
     end
     db.saved[old], db.saved[new] = nil, nil
+    db.normal[old], db.normal[new] = nil, nil
     db.trinketSlot = new
     Notify("Riding and swimming trinkets now use the " .. SLOT_NAMES[new]:lower() .. " slot.")
 end
@@ -508,6 +547,8 @@ local function InitDB()
     if db.minimap == nil then db.minimap = true end
     if db.trinketSlot ~= 13 and db.trinketSlot ~= 14 then db.trinketSlot = 14 end
     if type(db.saved) ~= "table" then db.saved = {} end
+    if type(db.normal) ~= "table" then db.normal = {} end   -- [slot] = last normal item seen there
+    if type(db.log) ~= "table" then db.log = {} end         -- recent swap history
     -- The default items are only filled in on first run, so removed items stay removed.
     if type(db.sets) ~= "table" then
         db.sets = {
@@ -531,6 +572,7 @@ end
 local frame = CreateFrame("Frame")
 frame:RegisterEvent("PLAYER_LOGIN")
 frame:RegisterEvent("PLAYER_REGEN_ENABLED")
+frame:RegisterEvent("PLAYER_ENTERING_WORLD")
 -- These fire the instant you mount or dismount, so normal gear goes back on
 -- before you can get into a fight (gear can't be swapped once combat starts).
 -- Not every game version has every event, so a missing one is skipped.
@@ -544,6 +586,10 @@ frame:SetScript("OnEvent", function(_, event)
     if event == "PLAYER_LOGIN" then
         InitDB()
         UpdateMinimapButton()
+    elseif event == "PLAYER_ENTERING_WORLD" then
+        -- Just after a loading screen the game may not know what you are wearing
+        -- yet, so wait a moment before touching any gear.
+        holdUntil = GetTime() + 2
     elseif event == "PLAYER_REGEN_ENABLED" then
         -- Combat just ended: fix anything that had to wait, right away.
         for slot in pairs(nextTry) do nextTry[slot] = nil end
