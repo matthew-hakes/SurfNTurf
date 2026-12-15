@@ -11,9 +11,11 @@
 local PREFIX = "|cff33ff99SurfNTurf|r: "
 local EMPTY = "EMPTY"            -- marker: the slot was empty before we used it
 local TICK = 0.2                 -- seconds between checks
-local RETRY = 1.0                -- seconds to wait before retrying a slot
+local RETRY = 0.5                -- seconds to wait before retrying a slot
 local ON_DELAY = 0.2             -- state must hold this long before gear goes on
-local OFF_DELAY = { mount = 0.3, swim = 1.5 } -- ...and this long before it comes off
+-- ...and this long before it comes off. Riding gear comes off at once, so a tank
+-- who dismounts into a pull has normal gear back before combat locks it.
+local OFF_DELAY = { mount = 0, swim = 1.5 }
 
 local DEFAULT_MOUNT_ITEM = "Carrot on a Stick"        -- trinket
 local DEFAULT_SWIM_ITEM = "Cloak of Hermitic Bliss"   -- back
@@ -517,9 +519,26 @@ local function InitDB()
     if type(db.sets.swim) ~= "table" then db.sets.swim = {} end
 end
 
+local function Check()
+    local now = GetTime()
+    -- The game counts a flight path as being mounted, but riding gear does nothing
+    -- there, so normal gear stays on for the flight.
+    UpdateState("mount", IsMounted() and not (UnitOnTaxi and UnitOnTaxi("player")), now)
+    UpdateState("swim", IsSwimming(), now)
+    Evaluate(now)
+end
+
 local frame = CreateFrame("Frame")
 frame:RegisterEvent("PLAYER_LOGIN")
 frame:RegisterEvent("PLAYER_REGEN_ENABLED")
+-- These fire the instant you mount or dismount, so normal gear goes back on
+-- before you can get into a fight (gear can't be swapped once combat starts).
+-- Not every game version has every event, so a missing one is skipped.
+pcall(frame.RegisterEvent, frame, "PLAYER_MOUNT_DISPLAY_CHANGED")
+pcall(frame.RegisterEvent, frame, "UPDATE_SHAPESHIFT_FORM")
+if frame.RegisterUnitEvent then
+    pcall(frame.RegisterUnitEvent, frame, "UNIT_AURA", "player")
+end
 
 frame:SetScript("OnEvent", function(_, event)
     if event == "PLAYER_LOGIN" then
@@ -529,6 +548,8 @@ frame:SetScript("OnEvent", function(_, event)
         -- Combat just ended: fix anything that had to wait, right away.
         for slot in pairs(nextTry) do nextTry[slot] = nil end
         Evaluate(GetTime())
+    else
+        Check()
     end
 end)
 
@@ -537,12 +558,7 @@ frame:SetScript("OnUpdate", function(_, elapsed)
     elapsedTotal = elapsedTotal + elapsed
     if elapsedTotal < TICK then return end
     elapsedTotal = 0
-    local now = GetTime()
-    -- The game counts a flight path as being mounted, but riding gear does nothing
-    -- there, so normal gear stays on for the flight.
-    UpdateState("mount", IsMounted() and not (UnitOnTaxi and UnitOnTaxi("player")), now)
-    UpdateState("swim", IsSwimming(), now)
-    Evaluate(now)
+    Check()
 end)
 
 -- The only command: open or close the settings window.
